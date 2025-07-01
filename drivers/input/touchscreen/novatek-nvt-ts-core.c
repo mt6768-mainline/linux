@@ -107,17 +107,17 @@ static int nvt_ts_start(struct input_dev *dev)
 		return ret;
 	}
 
-	enable_irq(data->irq);
 	gpiod_set_value_cansleep(data->reset_gpio, 0);
 
 	ret = nvt_ts_upload_firmware(data);
 	if (ret) {
 		dev_err(data->dev, "failed to upload firmware: %d\n", ret);
-		disable_irq(data->irq);
 		gpiod_set_value_cansleep(data->reset_gpio, 1);
 		regulator_bulk_disable(ARRAY_SIZE(data->regulators), data->regulators);
 		return ret;
 	}
+
+	enable_irq(data->irq);
 
 	return 0;
 }
@@ -131,9 +131,23 @@ static void nvt_ts_stop(struct input_dev *dev)
 	regulator_bulk_disable(ARRAY_SIZE(data->regulators), data->regulators);
 }
 
+static void nvt_ts_panel_prepare_work(struct work_struct *work)
+{
+	struct nvt_ts_data *data = container_of(work, struct nvt_ts_data, panel_follower_prepare_work);
+
+	int ret = nvt_ts_start(data->input);
+	if (!ret) {
+		WRITE_ONCE(data->prepare_work_finished, true);
+		smp_wmb();
+	}
+}
+
 static int nvt_ts_suspend(struct device *dev)
 {
 	const struct nvt_ts_data *data = dev_get_drvdata(dev);
+
+	if (drm_is_panel_follower(dev))
+		return 0;
 
 	guard(mutex)(&data->input->mutex);
 
@@ -147,13 +161,47 @@ static int nvt_ts_resume(struct device *dev)
 {
 	const struct nvt_ts_data *data = dev_get_drvdata(dev);
 
+	if (drm_is_panel_follower(dev))
+		return 0;
+
 	guard(mutex)(&data->input->mutex);
 
 	if (input_device_enabled(data->input))
-		nvt_ts_start(data->input);
+		return nvt_ts_start(data->input);
 
 	return 0;
 }
+
+static int panel_prepared(struct drm_panel_follower *follower)
+{
+	struct nvt_ts_data *data = container_of(follower, struct nvt_ts_data, panel_follower);
+
+	WRITE_ONCE(data->prepare_work_finished, false);
+	schedule_work(&data->panel_follower_prepare_work);
+
+	return 0;
+}
+
+static int panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct nvt_ts_data *data = container_of(follower, struct nvt_ts_data, panel_follower);
+
+	cancel_work_sync(&data->panel_follower_prepare_work);
+
+	smp_rmb();
+	if (!READ_ONCE(data->prepare_work_finished))
+		return 0;
+
+	WRITE_ONCE(data->prepare_work_finished, false);
+	nvt_ts_stop(data->input);
+
+	return 0;
+}
+
+static struct drm_panel_follower_funcs nvt_ts_panel_follower_funcs = {
+	.panel_prepared = panel_prepared,
+	.panel_unpreparing = panel_unpreparing,
+};
 
 EXPORT_GPL_SIMPLE_DEV_PM_OPS(nvt_ts_pm_ops, nvt_ts_suspend, nvt_ts_resume);
 
@@ -253,8 +301,6 @@ int nvt_ts_probe(struct device *dev, int irq, struct regmap *regmap,
 
 	input->name = dev_name(dev);
 	input->id = *id;
-	input->open = nvt_ts_start;
-	input->close = nvt_ts_stop;
 
 	input_set_abs_params(input, ABS_MT_POSITION_X, 0, width - 1, 0, 0);
 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, height - 1, 0, 0);
@@ -275,9 +321,22 @@ int nvt_ts_probe(struct device *dev, int irq, struct regmap *regmap,
 	if (error)
 		return dev_err_probe(dev, error, "failed to request irq\n");
 
+	if (!drm_is_panel_follower(dev)) {
+		input->open = nvt_ts_start;
+		input->close = nvt_ts_stop;
+	}
+
 	error = input_register_device(input);
 	if (error)
 		return dev_err_probe(dev, error, "failed to register input device\n");
+
+	if (drm_is_panel_follower(dev)) {
+		INIT_WORK(&data->panel_follower_prepare_work, nvt_ts_panel_prepare_work);
+		data->panel_follower.funcs = &nvt_ts_panel_follower_funcs;
+		error = devm_drm_panel_add_follower(dev, &data->panel_follower);
+		if (error)
+			return dev_err_probe(dev, error, "failed to add panel follower\n");
+	}
 
 	return 0;
 }
