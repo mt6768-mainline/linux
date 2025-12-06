@@ -60,7 +60,10 @@ properties:
   "#io-channel-cells":
     const: 1
 
-additionalProperties: false
+  nvmem-cells:
+    maxItems: 1
+    description:
+      Phandle to the NVMEM cell containing the AUXADC calibration data.
 
 required:
   - compatible
@@ -68,6 +71,19 @@ required:
   - clocks
   - clock-names
   - "#io-channel-cells"
+
+allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: mediatek,mt6765-auxadc
+    then:
+      properties:
+        nvmem-cells: false
+
+additionalProperties: false
 
 examples:
   - |
