@@ -4,13 +4,17 @@
  * Author: Zhiyong Tao <zhiyong.tao@mediatek.com>
  */
 
+#include <linux/bitfield.h>
+#include <linux/bits.h>
 #include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/iopoll.h>
@@ -40,10 +44,17 @@ struct mtk_auxadc_compatible {
 	bool check_global_idle;
 };
 
+struct mt6577_adc_cali_info {
+	bool cali_en;
+	s32 cali_ge;
+	s32 cali_oe;
+};
+
 struct mt6577_auxadc_device {
 	void __iomem *reg_base;
 	struct clk *adc_clk;
 	struct mutex lock;
+	struct mt6577_adc_cali_info cali;
 	const struct mtk_auxadc_compatible *dev_comp;
 };
 
@@ -92,9 +103,50 @@ static const struct iio_chan_spec mt6577_auxadc_iio_channels[] = {
 #define VOLTAGE_FULL_RANGE  1500	/* VA voltage */
 #define AUXADC_PRECISE      4096	/* 12 bits */
 
-static int mt_auxadc_get_cali_data(int rawdata, bool enable_cali)
+/* For calibration */
+#define MT6765_AUXADC_CALI_OE_MASK	GENMASK(9, 0)
+#define MT6765_AUXADC_CALI_GE_MASK	GENMASK(19, 10)
+#define MT6765_AUXADC_CALI_EN_MASK	BIT(20)
+#define MT6765_AUXADC_CALI_OFFSET	512
+
+static int mt6577_auxadc_update_cali(struct device *dev,
+				     struct mt6577_auxadc_device *adc_dev)
 {
-	return rawdata;
+	struct mt6577_adc_cali_info *adc_cali = &adc_dev->cali;
+	u32 val;
+	int ret;
+
+	if (!device_property_present(dev, "nvmem-cells"))
+		return 0;
+
+	ret = nvmem_cell_read_u32(dev, NULL, &val);
+	if (ret) {
+		if (ret == -EOPNOTSUPP)
+			return 0;
+
+		return dev_err_probe(dev, ret, "failed to read calibration data\n");
+	}
+
+	adc_cali->cali_en = FIELD_GET(MT6765_AUXADC_CALI_EN_MASK, val);
+	if (adc_cali->cali_en) {
+		adc_cali->cali_oe = (s32)FIELD_GET(MT6765_AUXADC_CALI_OE_MASK, val) -
+				    MT6765_AUXADC_CALI_OFFSET;
+		adc_cali->cali_ge = (s32)FIELD_GET(MT6765_AUXADC_CALI_GE_MASK, val) -
+				    MT6765_AUXADC_CALI_OFFSET;
+	} else {
+		dev_info(dev, "Device not calibrated, using default calibration values\n");
+	}
+
+	return 0;
+}
+
+static int mt6577_auxadc_get_cali_data(const struct mt6577_adc_cali_info *adc_cali,
+				       int rawdata)
+{
+	int val = (AUXADC_PRECISE * (rawdata - adc_cali->cali_oe)) /
+		  (AUXADC_PRECISE + adc_cali->cali_ge);
+
+	return max(0, val);
 }
 
 static inline void mt6577_auxadc_mod_reg(void __iomem *reg,
@@ -190,8 +242,8 @@ static int mt6577_auxadc_read_raw(struct iio_dev *indio_dev,
 				chan->channel);
 			return *val;
 		}
-		if (adc_dev->dev_comp->sample_data_cali)
-			*val = mt_auxadc_get_cali_data(*val, true);
+		if (adc_dev->dev_comp->sample_data_cali && adc_dev->cali.cali_en)
+			*val = mt6577_auxadc_get_cali_data(&adc_dev->cali, *val);
 
 		/* Convert adc raw data to voltage: 0 - 1500 mV */
 		*val = *val * VOLTAGE_FULL_RANGE / AUXADC_PRECISE;
@@ -284,6 +336,12 @@ static int mt6577_auxadc_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &adc_dev->lock);
 	if (ret)
 		return ret;
+
+	if (adc_dev->dev_comp->sample_data_cali) {
+		ret = mt6577_auxadc_update_cali(dev, adc_dev);
+		if (ret)
+			return ret;
+	}
 
 	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_MISC,
 			      MT6577_AUXADC_PDN_EN, 0);
