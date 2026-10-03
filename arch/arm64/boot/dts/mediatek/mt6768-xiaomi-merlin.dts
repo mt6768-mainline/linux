@@ -93,3 +93,20 @@
 	pinctrl-names = "default";
 	status = "okay";
 };
+
+&usb {
+	dr_mode = "otg";
+	status = "okay";
+};
+
+&u2port0 {
+	mediatek,intr = <29>;
+	mediatek,discth = <7>;
+	mediatek,eye-vrt = <5>;
+	mediatek,eye-term = <5>;
+	mediatek,pre-emphasis = <1>;
+};
+
+&u2phy {
+	status = "okay";
+};
