@@ -1,0 +1,8 @@
+/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
+
+#ifndef _DT_BINDINGS_CLK_MEDIATEK_MT6768_GCE_H
+#define _DT_BINDINGS_CLK_MEDIATEK_MT6768_GCE_H
+
+#define CLK_GCE_GCE			0
+
+#endif /* _DT_BINDINGS_CLK_MEDIATEK_MT6768_GCE_H */
