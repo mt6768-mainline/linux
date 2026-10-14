@@ -24,6 +24,7 @@ properties:
   compatible:
     enum:
       - mediatek,mt6735-power-controller
+      - mediatek,mt6768-power-controller
       - mediatek,mt6795-power-controller
       - mediatek,mt6858-power-controller
       - mediatek,mt6893-power-controller
@@ -163,6 +164,20 @@ allOf:
         compatible:
           contains:
             enum:
+              - mediatek,mt6768-power-controller
+              - mediatek,mt8183-power-controller
+    then:
+      properties:
+        access-controllers:
+          items:
+            - description: handle to INFRACFG register block
+            - description: handle to SMI_COMMON register block
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
               - mediatek,mt6858-power-controller
     then:
       properties:
@@ -180,7 +195,6 @@ allOf:
         compatible:
           contains:
             enum:
-              - mediatek,mt8183-power-controller
               - mediatek,mt8196-power-controller
     then:
       properties:
