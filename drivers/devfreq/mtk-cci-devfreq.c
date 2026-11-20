@@ -5,6 +5,7 @@
 
 #include <linux/clk.h>
 #include <linux/devfreq.h>
+#include <linux/interconnect.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
@@ -28,6 +29,7 @@ struct mtk_ccifreq_drv {
 	struct regulator *sram_reg;
 	struct clk *cci_clk;
 	struct clk *inter_clk;
+	struct icc_path *icc_path;
 	int inter_voltage;
 	unsigned long pre_freq;
 	/* Avoid race condition for regulators between notify and policy */
@@ -123,6 +125,22 @@ static int mtk_ccifreq_set_voltage(struct mtk_ccifreq_drv *drv, int new_voltage)
 	return 0;
 }
 
+static int mtk_ccifreq_set_bw(struct mtk_ccifreq_drv *drv,
+			      struct dev_pm_opp *opp)
+{
+	u32 avg_bw = 0, peak_bw = 0;
+
+	if (!drv->icc_path)
+		return 0;
+
+	if (opp) {
+		avg_bw = dev_pm_opp_get_bw(opp, false, 0);
+		peak_bw = dev_pm_opp_get_bw(opp, true, 0);
+	}
+
+	return icc_set_bw(drv->icc_path, avg_bw, peak_bw);
+}
+
 static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 			      u32 flags)
 {
@@ -152,21 +170,28 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	}
 
 	voltage = dev_pm_opp_get_voltage(opp);
-	dev_pm_opp_put(opp);
 
 	pre_voltage = regulator_get_voltage(drv->proc_reg);
 	if (pre_voltage < 0) {
 		dev_err(dev, "invalid vproc value: %d\n", pre_voltage);
 		ret = pre_voltage;
-		goto out_unlock;
+		goto out_put_opp;
 	}
 
-	/* scale up: set voltage first then freq. */
+	/* scale up: set voltage and bandwidth first then freq. */
 	target_voltage = max(inter_voltage, voltage);
 	if (pre_voltage <= target_voltage) {
 		ret = mtk_ccifreq_set_voltage(drv, target_voltage);
 		if (ret) {
 			dev_err(dev, "failed to scale up voltage\n");
+			goto out_restore_voltage;
+		}
+	}
+
+	if (*freq > drv->pre_freq) {
+		ret = mtk_ccifreq_set_bw(drv, opp);
+		if (ret) {
+			dev_err(dev, "failed to scale up bandwidth: %d\n", ret);
 			goto out_restore_voltage;
 		}
 	}
@@ -191,7 +216,7 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	if (ret) {
 		dev_err(dev, "failed to re-parent cci clock\n");
 		mtk_ccifreq_set_voltage(drv, inter_voltage);
-		goto out_unlock;
+		goto out_put_opp;
 	}
 
 	/*
@@ -202,17 +227,27 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 		ret = mtk_ccifreq_set_voltage(drv, voltage);
 		if (ret) {
 			dev_err(dev, "failed to scale down voltage\n");
-			goto out_unlock;
+			goto out_put_opp;
 		}
 	}
 
+	if (*freq <= drv->pre_freq) {
+		ret = mtk_ccifreq_set_bw(drv, opp);
+		if (ret)
+			dev_err(dev, "failed to scale down bandwidth: %d\n", ret);
+	}
+
 	drv->pre_freq = *freq;
+	dev_pm_opp_put(opp);
 	mutex_unlock(&drv->reg_lock);
 
-	return 0;
+	return ret;
 
 out_restore_voltage:
 	mtk_ccifreq_set_voltage(drv, pre_voltage);
+
+out_put_opp:
+	dev_pm_opp_put(opp);
 
 out_unlock:
 	mutex_unlock(&drv->reg_lock);
@@ -335,13 +370,20 @@ static int mtk_ccifreq_probe(struct platform_device *pdev)
 	if (ret)
 		goto out_free_resources;
 
+	drv->icc_path = devm_of_icc_get_by_index(dev, 0);
+	if (IS_ERR(drv->icc_path)) {
+		ret = dev_err_probe(dev, PTR_ERR(drv->icc_path),
+				    "failed to get icc path\n");
+		goto out_disable_cci_clk;
+	}
+
 	ret = mtk_ccifreq_set_speedbin(dev);
 	if (ret)
 		goto out_disable_cci_clk;
 
 	ret = dev_pm_opp_of_add_table(dev);
 	if (ret) {
-		dev_err(dev, "failed to add opp table: %d\n", ret);
+		dev_err_probe(dev, ret, "failed to add opp table\n");
 		goto out_disable_cci_clk;
 	}
 
@@ -395,7 +437,26 @@ static int mtk_ccifreq_probe(struct platform_device *pdev)
 		dev_err(dev, "failed to register opp notifier: %d\n", ret);
 		goto out_remove_opp_table;
 	}
+
+	rate = clk_get_rate(drv->cci_clk);
+	opp = devfreq_recommended_opp(dev, &rate, 0);
+	if (IS_ERR(opp)) {
+		ret = PTR_ERR(opp);
+		dev_err(dev, "failed to get initial opp: %d\n", ret);
+		goto out_unregister_notifier;
+	}
+
+	ret = mtk_ccifreq_set_bw(drv, opp);
+	dev_pm_opp_put(opp);
+	if (ret) {
+		dev_err(dev, "failed to set initial opp bandwidth: %d\n", ret);
+		goto out_unregister_notifier;
+	}
+
 	return 0;
+
+out_unregister_notifier:
+	dev_pm_opp_unregister_notifier(dev, &drv->opp_nb);
 
 out_remove_opp_table:
 	dev_pm_opp_of_remove_table(dev);
@@ -421,6 +482,7 @@ static void mtk_ccifreq_remove(struct platform_device *pdev)
 	drv = platform_get_drvdata(pdev);
 
 	dev_pm_opp_unregister_notifier(dev, &drv->opp_nb);
+	mtk_ccifreq_set_bw(drv, NULL);
 	dev_pm_opp_of_remove_table(dev);
 	clk_disable_unprepare(drv->cci_clk);
 	regulator_disable(drv->proc_reg);
