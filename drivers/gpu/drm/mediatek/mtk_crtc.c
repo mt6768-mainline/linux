@@ -5,7 +5,9 @@
 
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
+#include <linux/interconnect.h>
 #include <linux/mailbox_controller.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
@@ -16,6 +18,8 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
@@ -61,6 +65,8 @@ struct mtk_crtc {
 	struct device			*mmsys_dev;
 	struct device			*dma_dev;
 	struct mtk_mutex		*mutex;
+	struct icc_path			**icc_paths;
+	u32				*icc_bw;
 	unsigned int			ddp_comp_nr;
 	unsigned int			num_conn_routes;
 	const struct mtk_drm_route	*conn_routes;
@@ -772,6 +778,97 @@ void mtk_crtc_async_update(struct drm_crtc *crtc, struct drm_plane *plane,
 	mtk_crtc_update_config(mtk_crtc, false);
 }
 
+static int mtk_crtc_num_comp_planes(struct mtk_crtc *mtk_crtc, int comp_idx);
+
+static u32 mtk_crtc_calc_comp_bw(struct mtk_crtc *mtk_crtc,
+				 unsigned int start_plane,
+				 unsigned int num_planes)
+{
+	struct drm_crtc *crtc = &mtk_crtc->base;
+	unsigned int vrefresh = drm_mode_vrefresh(&crtc->state->adjusted_mode);
+	u64 total_bw = 0;
+	unsigned int i;
+
+	if (!vrefresh)
+		return 0;
+
+	for (i = start_plane; i < start_plane + num_planes; i++) {
+		struct drm_plane *plane = &mtk_crtc->planes[i];
+		struct drm_plane_state *state = plane->state;
+		struct mtk_plane_state *mtk_state;
+		u64 bw;
+
+		if (!state || !state->visible || !state->fb)
+			continue;
+
+		mtk_state = to_mtk_plane_state(state);
+		if (!mtk_state->pending.enable)
+			continue;
+
+		/*
+		 * Scale raw scanout bytes/s by 2.5x (1 / 0.40) to account for
+		 * blanking burst rate, EMI efficiency, and real-time display
+		 * headroom (matching MediaTek's 40% HRT EMI occupancy limit).
+		 */
+		bw = (u64)mtk_state->pending.width * mtk_state->pending.height *
+		     state->fb->format->cpp[0] * vrefresh;
+		total_bw += DIV_ROUND_UP_ULL(bw * 5, 2 * 1000);
+	}
+
+	return min_t(u64, total_bw, U32_MAX);
+}
+
+static void mtk_crtc_update_bw(struct mtk_crtc *mtk_crtc, bool scale_up)
+{
+	unsigned int plane_idx = 0;
+	unsigned int i;
+
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		unsigned int num_planes = mtk_crtc_num_comp_planes(mtk_crtc, i);
+
+		if (!num_planes)
+			continue;
+
+		if (mtk_crtc->icc_paths[i]) {
+			u32 new_bw = mtk_crtc_calc_comp_bw(mtk_crtc, plane_idx,
+							   num_planes);
+			int ret;
+
+			if ((scale_up && new_bw > mtk_crtc->icc_bw[i]) ||
+			    (!scale_up && new_bw < mtk_crtc->icc_bw[i])) {
+				ret = icc_set_bw(mtk_crtc->icc_paths[i],
+						 new_bw, 0);
+				if (ret)
+					drm_err(mtk_crtc->base.dev,
+						"Failed to set comp %u bw %u: %d\n",
+						i, new_bw, ret);
+				else
+					mtk_crtc->icc_bw[i] = new_bw;
+			}
+		}
+
+		plane_idx += num_planes;
+	}
+}
+
+static void mtk_crtc_clear_bw(struct mtk_crtc *mtk_crtc)
+{
+	unsigned int i;
+
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		if (!mtk_crtc->icc_paths[i] || !mtk_crtc->icc_bw[i])
+			continue;
+
+		icc_set_bw(mtk_crtc->icc_paths[i], 0, 0);
+		mtk_crtc->icc_bw[i] = 0;
+	}
+}
+
+static void mtk_crtc_icc_put(void *data)
+{
+	icc_put(data);
+}
+
 static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 				   struct drm_atomic_commit *state)
 {
@@ -840,6 +937,7 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
 	mtk_ddp_comp_power_off(comp);
 	mtk_drm_update_mm_opp(dev, mtk_crtc->mmsys_dev);
+	mtk_crtc_clear_bw(mtk_crtc);
 
 	mtk_crtc->enabled = false;
 }
@@ -883,7 +981,9 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 			mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
 			mtk_ddp_ctm_set(mtk_crtc->ddp_comp[i], crtc->state);
 		}
+	mtk_crtc_update_bw(mtk_crtc, true);
 	mtk_crtc_update_config(mtk_crtc, !!mtk_crtc->event);
+	mtk_crtc_update_bw(mtk_crtc, false);
 }
 
 static const struct drm_crtc_funcs mtk_crtc_funcs = {
@@ -1068,6 +1168,43 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 
 	mtk_crtc->ddp_comp_nr = path_len;
 	mtk_crtc->mmsys_dev = priv->mmsys_dev;
+
+	mtk_crtc->icc_paths = devm_kcalloc(dev, path_len,
+					   sizeof(*mtk_crtc->icc_paths),
+					   GFP_KERNEL);
+	if (!mtk_crtc->icc_paths)
+		return -ENOMEM;
+
+	mtk_crtc->icc_bw = devm_kcalloc(dev, path_len,
+					sizeof(*mtk_crtc->icc_bw),
+					GFP_KERNEL);
+	if (!mtk_crtc->icc_bw)
+		return -ENOMEM;
+
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		struct mtk_ddp_comp *comp = &priv->ddp_comp[path[i]];
+		struct icc_path *icc_path;
+
+		mtk_crtc->ddp_comp[i] = comp;
+
+		if (!mtk_crtc_num_comp_planes(mtk_crtc, i) || !comp->dev->of_node)
+			continue;
+
+		icc_path = of_icc_get_by_index(comp->dev, 0);
+		if (IS_ERR(icc_path))
+			return dev_err_probe(dev, PTR_ERR(icc_path),
+					     "Failed to get icc path for comp %d\n",
+					     i);
+
+		if (icc_path) {
+			ret = devm_add_action_or_reset(dev, mtk_crtc_icc_put,
+						       icc_path);
+			if (ret)
+				return ret;
+
+			mtk_crtc->icc_paths[i] = icc_path;
+		}
+	}
 
 	mtk_crtc->mutex = mtk_mutex_get(priv->mutex_dev);
 	if (IS_ERR(mtk_crtc->mutex)) {
