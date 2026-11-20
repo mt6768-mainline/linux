@@ -8,6 +8,7 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
+#include <linux/interconnect.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
@@ -45,6 +46,7 @@ struct mtk_cpu_dvfs_info {
 	struct regulator *sram_reg;
 	struct clk *cpu_clk;
 	struct clk *inter_clk;
+	struct icc_path *icc_path;
 	struct list_head list_head;
 	int intermediate_voltage;
 	bool need_voltage_tracking;
@@ -177,6 +179,22 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 	return ret;
 }
 
+static int mtk_cpufreq_set_bw(struct mtk_cpu_dvfs_info *info,
+			      struct dev_pm_opp *opp)
+{
+	u32 avg_bw = 0, peak_bw = 0;
+
+	if (!info->icc_path)
+		return 0;
+
+	if (opp) {
+		avg_bw = dev_pm_opp_get_bw(opp, false, 0);
+		peak_bw = dev_pm_opp_get_bw(opp, true, 0);
+	}
+
+	return icc_set_bw(info->icc_path, avg_bw, peak_bw);
+}
+
 static bool is_ccifreq_ready(struct mtk_cpu_dvfs_info *info)
 {
 	struct device_link *sup_link;
@@ -238,7 +256,6 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 		goto out;
 	}
 	vproc = dev_pm_opp_get_voltage(opp);
-	dev_pm_opp_put(opp);
 
 	/*
 	 * If MediaTek cci is supported but is not ready, we will use the value
@@ -259,7 +276,18 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 			dev_err(cpu_dev,
 				"cpu%d: failed to scale up voltage!\n", policy->cpu);
 			mtk_cpufreq_set_voltage(info, pre_vproc);
-			goto out;
+			goto out_put_opp;
+		}
+	}
+
+	if (freq_hz > pre_freq_hz) {
+		ret = mtk_cpufreq_set_bw(info, opp);
+		if (ret) {
+			dev_err(cpu_dev,
+				"cpu%d: failed to scale up bandwidth: %d\n",
+				policy->cpu, ret);
+			mtk_cpufreq_set_voltage(info, pre_vproc);
+			goto out_put_opp;
 		}
 	}
 
@@ -269,7 +297,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 		dev_err(cpu_dev,
 			"cpu%d: failed to re-parent cpu clock!\n", policy->cpu);
 		mtk_cpufreq_set_voltage(info, pre_vproc);
-		goto out;
+		goto out_put_opp;
 	}
 
 	/* Set the original PLL to target rate. */
@@ -279,7 +307,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 			"cpu%d: failed to scale cpu clock rate!\n", policy->cpu);
 		clk_set_parent(cpu_clk, armpll);
 		mtk_cpufreq_set_voltage(info, pre_vproc);
-		goto out;
+		goto out_put_opp;
 	}
 
 	/* Set parent of CPU clock back to the original PLL. */
@@ -288,7 +316,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 		dev_err(cpu_dev,
 			"cpu%d: failed to re-parent cpu clock!\n", policy->cpu);
 		mtk_cpufreq_set_voltage(info, inter_vproc);
-		goto out;
+		goto out_put_opp;
 	}
 
 	/*
@@ -303,12 +331,22 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
 			clk_set_parent(cpu_clk, info->inter_clk);
 			clk_set_rate(armpll, pre_freq_hz);
 			clk_set_parent(cpu_clk, armpll);
-			goto out;
+			goto out_put_opp;
 		}
+	}
+
+	if (freq_hz <= pre_freq_hz) {
+		ret = mtk_cpufreq_set_bw(info, opp);
+		if (ret)
+			dev_err(cpu_dev,
+				"cpu%d: failed to scale down bandwidth: %d\n",
+				policy->cpu, ret);
 	}
 
 	info->current_freq = freq_hz;
 
+out_put_opp:
+	dev_pm_opp_put(opp);
 out:
 	mutex_unlock(&info->reg_lock);
 
@@ -469,11 +507,18 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 		}
 	}
 
+	info->icc_path = of_icc_get_by_index(cpu_dev, 0);
+	if (IS_ERR(info->icc_path)) {
+		ret = dev_err_probe(cpu_dev, PTR_ERR(info->icc_path),
+				    "cpu%d: failed to get icc path\n", cpu);
+		goto out_disable_sram_reg;
+	}
+
 	info->opp_token = mtk_cpu_parse_speedbin(cpu);
 	if (info->opp_token < 0) {
 		ret = info->opp_token;
 		dev_err_probe(cpu_dev, ret, "cpu%d: failed to set OPP config\n", cpu);
-		goto out_disable_sram_reg;
+		goto out_put_icc_path;
 	}
 
 	/* Get OPP-sharing information from "operating-points-v2" bindings */
@@ -548,7 +593,29 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
 						info->soc_data->proc_max_volt),
 					    info->soc_data->min_volt_shift);
 
+	rate = info->current_freq;
+	opp = dev_pm_opp_find_freq_ceil(cpu_dev, &rate);
+	if (opp == ERR_PTR(-ERANGE))
+		opp = dev_pm_opp_find_freq_floor(cpu_dev, &rate);
+	if (IS_ERR(opp)) {
+		ret = dev_err_probe(cpu_dev, PTR_ERR(opp),
+				    "cpu%d: failed to get initial opp\n", cpu);
+		goto out_unregister_notifier;
+	}
+
+	ret = mtk_cpufreq_set_bw(info, opp);
+	dev_pm_opp_put(opp);
+	if (ret) {
+		dev_err_probe(cpu_dev, ret,
+			      "cpu%d: failed to set initial OPP bandwidth\n",
+			      cpu);
+		goto out_unregister_notifier;
+	}
+
 	return 0;
+
+out_unregister_notifier:
+	dev_pm_opp_unregister_notifier(cpu_dev, &info->opp_nb);
 
 out_disable_inter_clock:
 	clk_disable_unprepare(info->inter_clk);
@@ -562,6 +629,9 @@ out_free_opp_table:
 out_free_speedbin:
 	if (info->opp_token > 0)
 		dev_pm_opp_clear_config(info->opp_token);
+
+out_put_icc_path:
+	icc_put(info->icc_path);
 
 out_disable_sram_reg:
 	if (info->sram_reg)
@@ -592,6 +662,8 @@ out_put_cci_dev:
 
 static void mtk_cpu_dvfs_info_release(struct mtk_cpu_dvfs_info *info)
 {
+	mtk_cpufreq_set_bw(info, NULL);
+	icc_put(info->icc_path);
 	regulator_disable(info->proc_reg);
 	regulator_put(info->proc_reg);
 	if (info->sram_reg) {
