@@ -5,11 +5,13 @@
  */
 
 #include <linux/aperture.h>
+#include <linux/cleanup.h>
 #include <linux/component.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/dma-mapping.h>
 
@@ -467,6 +469,114 @@ static bool mtk_drm_find_mmsys_comp(struct mtk_drm_private *private, int comp_id
 	return false;
 }
 
+static int mtk_drm_opp_init(struct mtk_drm_private *priv)
+{
+	static const char * const reg_names[] = { "vcore", NULL };
+	struct device *mmsys_dev = priv->mmsys_dev;
+	struct dev_pm_opp *opp;
+	unsigned long rate = 0;
+	int ret;
+
+	if (!of_property_present(mmsys_dev->of_node, "operating-points-v2"))
+		return 0;
+
+	ret = devm_mutex_init(priv->dev, &priv->mm_opp_lock);
+	if (ret)
+		return ret;
+
+	priv->opp_token = dev_pm_opp_set_regulators(mmsys_dev, reg_names);
+	if (priv->opp_token < 0)
+		return dev_err_probe(priv->dev, priv->opp_token,
+				     "Failed to set MM OPP regulators\n");
+
+	ret = dev_pm_opp_of_add_table(mmsys_dev);
+	if (ret) {
+		dev_pm_opp_clear_config(priv->opp_token);
+		return dev_err_probe(priv->dev, ret,
+				     "Failed to add MM OPP table\n");
+	}
+
+	priv->has_opp = true;
+
+	opp = dev_pm_opp_find_freq_ceil(mmsys_dev, &rate);
+	if (IS_ERR(opp)) {
+		ret = PTR_ERR(opp);
+		dev_err(priv->dev, "Failed to find initial MM OPP: %d\n", ret);
+		goto err_remove_opp;
+	}
+
+	ret = dev_pm_opp_set_opp(mmsys_dev, opp);
+	dev_pm_opp_put(opp);
+	if (ret) {
+		dev_err(priv->dev, "Failed to set initial MM OPP: %d\n", ret);
+		goto err_remove_opp;
+	}
+
+	return 0;
+
+err_remove_opp:
+	dev_pm_opp_of_remove_table(mmsys_dev);
+	dev_pm_opp_clear_config(priv->opp_token);
+	priv->has_opp = false;
+	return ret;
+}
+
+static void mtk_drm_opp_deinit(struct mtk_drm_private *priv)
+{
+	if (!priv->has_opp)
+		return;
+
+	dev_pm_opp_of_remove_table(priv->mmsys_dev);
+	dev_pm_opp_clear_config(priv->opp_token);
+	priv->has_opp = false;
+}
+
+void mtk_drm_update_mm_opp(struct drm_device *drm, struct device *mmsys_dev)
+{
+	struct mtk_drm_private *private = drm->dev_private;
+	struct mtk_drm_private *priv = NULL;
+	struct dev_pm_opp *opp;
+	struct drm_crtc *crtc;
+	unsigned long rate = 0;
+	int i, ret;
+
+	for (i = 0; i < private->data->mmsys_dev_num; i++) {
+		if (private->all_drm_private[i]->mmsys_dev == mmsys_dev) {
+			priv = private->all_drm_private[i];
+			break;
+		}
+	}
+
+	if (!priv || !priv->has_opp)
+		return;
+
+	drm_for_each_crtc(crtc, drm) {
+		if (mtk_crtc_mmsys_dev_get(crtc) != mmsys_dev)
+			continue;
+		if (!crtc->state || !crtc->state->active)
+			continue;
+
+		rate = max(rate, (unsigned long)crtc->state->adjusted_mode.clock * 1000);
+	}
+
+	guard(mutex)(&priv->mm_opp_lock);
+
+	opp = dev_pm_opp_find_freq_ceil(mmsys_dev, &rate);
+	if (opp == ERR_PTR(-ERANGE))
+		opp = dev_pm_opp_find_freq_floor(mmsys_dev, &rate);
+	if (IS_ERR(opp)) {
+		dev_err(priv->dev, "Failed to find MM OPP for %lu Hz: %ld\n",
+			rate, PTR_ERR(opp));
+		return;
+	}
+
+	ret = dev_pm_opp_set_opp(mmsys_dev, opp);
+	dev_pm_opp_put(opp);
+	if (ret)
+		dev_err(priv->dev, "Failed to set MM OPP %lu Hz: %d\n",
+			rate, ret);
+}
+
 static int mtk_drm_kms_init(struct drm_device *drm)
 {
 	struct mtk_drm_private *private = drm->dev_private;
@@ -503,6 +613,12 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 				component_unbind_all(private->all_drm_private[i]->dev, drm);
 			return ret;
 		}
+	}
+
+	for (i = 0; i < private->data->mmsys_dev_num; i++) {
+		ret = mtk_drm_opp_init(private->all_drm_private[i]);
+		if (ret)
+			goto err_component_unbind;
 	}
 
 	/*
@@ -599,6 +715,9 @@ err_fini_poll:
 
 err_component_unbind:
 	for (i = 0; i < private->data->mmsys_dev_num; i++)
+		mtk_drm_opp_deinit(private->all_drm_private[i]);
+
+	for (i = 0; i < private->data->mmsys_dev_num; i++)
 		component_unbind_all(private->all_drm_private[i]->dev, drm);
 
 	return ret;
@@ -606,8 +725,14 @@ err_component_unbind:
 
 static void mtk_drm_kms_deinit(struct drm_device *drm)
 {
+	struct mtk_drm_private *private = drm->dev_private;
+	int i;
+
 	drm_kms_helper_poll_fini(drm);
 	drm_atomic_helper_shutdown(drm);
+
+	for (i = 0; i < private->data->mmsys_dev_num; i++)
+		mtk_drm_opp_deinit(private->all_drm_private[i]);
 
 	component_unbind_all(drm->dev, drm);
 }

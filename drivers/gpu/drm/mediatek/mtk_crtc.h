@@ -25,5 +25,6 @@ void mtk_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane);
 void mtk_crtc_async_update(struct drm_crtc *crtc, struct drm_plane *plane,
 			   struct drm_atomic_commit *plane_state);
 struct device *mtk_crtc_dma_dev_get(struct drm_crtc *crtc);
+struct device *mtk_crtc_mmsys_dev_get(struct drm_crtc *crtc);
 
 #endif /* MTK_CRTC_H */
