@@ -60,6 +60,9 @@ properties:
   nvmem-cells:
     maxItems: 1
 
+  interconnects:
+    maxItems: 1
+
 required:
   - compatible
   - clocks
