@@ -2332,6 +2332,7 @@
 			interrupts = <GIC_SPI 230 IRQ_TYPE_LEVEL_LOW>;
 			power-domains = <&spm MT6768_POWER_DOMAIN_MM>;
 			clocks = <&mmsys CLK_MM_DISP_OVL0>;
+			interconnects = <&emi_icc MASTER_MM_DISP &emi_icc SLAVE_DDR_EMI>;
 			iommus = <&iommu M4U_PORT_DISP_OVL0>;
 			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xb000 0x1000>;
 
@@ -2363,6 +2364,7 @@
 			interrupts = <GIC_SPI 242 IRQ_TYPE_LEVEL_LOW>;
 			power-domains = <&spm MT6768_POWER_DOMAIN_MM>;
 			clocks = <&mmsys CLK_MM_DISP_OVL0_2L>;
+			interconnects = <&emi_icc MASTER_MM_DISP &emi_icc SLAVE_DDR_EMI>;
 			iommus = <&iommu M4U_PORT_DISP_2L_OVL0_LARB0>;
 			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0xc000 0x1000>;
 
