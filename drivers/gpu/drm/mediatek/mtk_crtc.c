@@ -787,6 +787,8 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 		return;
 	}
 
+	mtk_drm_update_mm_opp(dev, mtk_crtc->mmsys_dev);
+
 	mtk_crtc_update_output(crtc, state);
 
 	ret = mtk_crtc_ddp_hw_init(mtk_crtc);
@@ -836,6 +838,7 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_crtc_vblank_off(crtc);
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
 	mtk_ddp_comp_power_off(comp);
+	mtk_drm_update_mm_opp(dev, mtk_crtc->mmsys_dev);
 
 	mtk_crtc->enabled = false;
 }
@@ -881,6 +884,9 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int i;
+
+	if (crtc->state->mode_changed)
+		mtk_drm_update_mm_opp(crtc->dev, mtk_crtc->mmsys_dev);
 
 	if (crtc->state->color_mgmt_changed)
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
@@ -1008,6 +1014,14 @@ struct device *mtk_crtc_dma_dev_get(struct drm_crtc *crtc)
 		return NULL;
 
 	return mtk_crtc->dma_dev;
+}
+
+struct device *mtk_crtc_mmsys_dev_get(struct drm_crtc *crtc)
+{
+	if (!crtc)
+		return NULL;
+
+	return to_mtk_crtc(crtc)->mmsys_dev;
 }
 
 int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
