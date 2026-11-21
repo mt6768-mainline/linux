@@ -1389,6 +1389,25 @@
 		};
 	};
 
+	mm_opp: opp-table-mmsys {
+		compatible = "operating-points-v2";
+
+		opp-228500000 {
+			opp-hz = /bits/ 64 <228500000>;
+			opp-microvolt = <650000 650000 800000>;
+		};
+
+		opp-312000000 {
+			opp-hz = /bits/ 64 <312000000>;
+			opp-microvolt = <700000 700000 800000>;
+		};
+
+		opp-457000000 {
+			opp-hz = /bits/ 64 <457000000>;
+			opp-microvolt = <800000 800000 800000>;
+		};
+	};
+
 	pmu-a55 {
 		compatible = "arm,cortex-a55-pmu";
 		interrupt-parent = <&gic>;
@@ -2255,6 +2274,9 @@
 		mmsys: syscon@14000000 {
 			compatible = "mediatek,mt6768-mmsys", "syscon";
 			reg = <0 0x14000000 0 0x1000>;
+			clocks = <&topckgen CLK_TOP_MM_SEL>;
+			operating-points-v2 = <&mm_opp>;
+			vcore-supply = <&dvfsrc_vcore>;
 			#clock-cells = <1>;
 			#reset-cells = <1>;
 			mboxes = <&gce 0 CMDQ_THR_PRIO_HIGHEST>,
