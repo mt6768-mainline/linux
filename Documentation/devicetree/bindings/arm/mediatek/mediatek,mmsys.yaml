@@ -63,6 +63,13 @@ properties:
   reg:
     maxItems: 1
 
+  clocks:
+    maxItems: 1
+
+  operating-points-v2: true
+
+  vcore-supply: true
+
   power-domains:
     description:
       A phandle and PM domain specifier as defined by bindings
