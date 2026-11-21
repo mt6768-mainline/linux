@@ -7,6 +7,7 @@
 #define MTK_DRM_DRV_H
 
 #include <linux/io.h>
+#include <linux/mutex.h>
 #include "mtk_ddp_comp.h"
 
 #define MAX_CONNECTOR	2
@@ -66,7 +67,12 @@ struct mtk_drm_private {
 	struct drm_atomic_commit *suspend_state;
 	unsigned int mbox_index;
 	struct mtk_drm_private **all_drm_private;
+	struct mutex mm_opp_lock;
+	int opp_token;
+	bool has_opp;
 };
+
+void mtk_drm_update_mm_opp(struct drm_device *drm, struct device *mmsys_dev);
 
 extern struct platform_driver mtk_disp_aal_driver;
 extern struct platform_driver mtk_disp_ccorr_driver;
