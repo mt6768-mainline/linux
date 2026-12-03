@@ -1978,7 +1978,7 @@ static int test_memcg_oom_group_spawn(const char *root)
 		goto cleanup;
 
 	/* The kill of the child is counted where the child was. */
-	if (cg_read_key_long(outside, "memory.events", "oom_kill ") != 0)
+	if (cg_read_key_s64(outside, "memory.events", "oom_kill ") != 0)
 		goto cleanup;
 
 	ret = KSFT_PASS;
