@@ -471,14 +471,10 @@ static int reset_queues_mes(struct device_queue_manager *dqm, struct queue *q)
 	if (WARN_ON(dqm->detect_hang_count > 0))
 		return 0;
 
-	if (!amdgpu_gpu_recovery) {
-		r = -ENOTRECOVERABLE;
-		goto fail;
-	}
-
 	memset(&queue_input, 0x0, sizeof(struct mes_remove_queue_input));
 	queue_input.doorbell_offset = q->properties.doorbell_off;
 	queue_input.gang_context_addr = q->gang_ctx_gpu_addr;
+	queue_input.gang_context_array_index = q->gang_ctx_array_index;
 	queue_input.queue_type = convert_to_amdgpu_ring_type(q->properties.type);
 	queue_input.remove_queue_after_reset = false;
 	queue_input.xcc_id = ffs(dqm->dev->xcc_mask) - 1;
@@ -3539,7 +3535,9 @@ struct device_queue_manager *device_queue_manager_init(struct kfd_node *dev)
 		break;
 
 	default:
-		if (KFD_GC_VERSION(dev) >= IP_VERSION(12, 1, 0))
+		if (KFD_GC_VERSION(dev) >= IP_VERSION(13, 0, 0))
+			device_queue_manager_init_v13(&dqm->asic_ops);
+		else if (KFD_GC_VERSION(dev) >= IP_VERSION(12, 1, 0))
 			device_queue_manager_init_v12_1(&dqm->asic_ops);
 		else if (KFD_GC_VERSION(dev) >= IP_VERSION(12, 0, 0))
 			device_queue_manager_init_v12(&dqm->asic_ops);
@@ -3612,7 +3610,9 @@ int kfd_dqm_suspend_bad_queue_mes(struct kfd_node *knode, u32 pasid, u32 doorbel
 
 		list_for_each_entry(q, &qpd->queues_list, list) {
 			if (q->doorbell_id == doorbell_id && q->properties.is_active) {
-				reset_queues_mes(dqm, q);
+				if (reset_queues_mes(dqm, q))
+					dev_dbg(knode->adev->dev,
+					"Fail to remove bad queue. doorbell_id 0x%x\n", q->doorbell_id);
 				q->properties.is_evicted = true;
 				q->properties.is_active = false;
 				decrement_queue_count(dqm, qpd, q);
@@ -3951,6 +3951,7 @@ int suspend_queues(struct kfd_process *p,
 		struct device *dev = dqm->dev->adev->dev;
 		struct qcm_process_device *qpd = &pdd->qpd;
 		struct queue *q;
+		bool is_mes = dqm->dev->kfd->shared_resources.enable_mes;
 		int r, per_device_suspended = 0;
 
 		mutex_lock(&p->event_mutex);
@@ -3964,7 +3965,6 @@ int suspend_queues(struct kfd_process *p,
 
 			if (q_idx != QUEUE_NOT_FOUND) {
 				int err = suspend_single_queue(dqm, pdd, q);
-				bool is_mes = dqm->dev->kfd->shared_resources.enable_mes;
 
 				if (!err) {
 					queue_ids[q_idx] &= ~KFD_DBG_QUEUE_INVALID_MASK;
@@ -3972,10 +3972,7 @@ int suspend_queues(struct kfd_process *p,
 						q->properties.exception_status &=
 							~exception_clear_mask;
 
-					if (is_mes)
-						total_suspended++;
-					else
-						per_device_suspended++;
+					per_device_suspended++;
 				} else if (err != -EBUSY) {
 					queue_ids[q_idx] |= KFD_DBG_QUEUE_ERROR_MASK;
 					break;
@@ -3983,10 +3980,11 @@ int suspend_queues(struct kfd_process *p,
 			}
 		}
 
-		if (!per_device_suspended) {
+		if (!per_device_suspended || is_mes) {
 			dqm_unlock(dqm);
 			mutex_unlock(&p->event_mutex);
-			if (total_suspended) {
+			if (per_device_suspended) {
+				total_suspended += per_device_suspended;
 				amdgpu_amdkfd_debug_mem_fence(dqm->dev->adev);
 				/* Heavy-weight TLB flush after MES suspends queues */
 				kfd_flush_tlb(pdd);
