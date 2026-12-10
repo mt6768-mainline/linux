@@ -422,6 +422,12 @@ static int mtk_clk_mux_notifier_cb(struct notifier_block *nb,
 		ret = mux_nb->ops->set_parent(hw, mux_nb->bypass_index);
 		break;
 	case POST_RATE_CHANGE:
+		ret = clk_hw_get_parent_index(hw);
+		if (ret >= 0)
+			ret = mux_nb->ops->set_parent(hw, ret);
+		else
+			ret = mux_nb->ops->set_parent(hw, mux_nb->original_index);
+		break;
 	case ABORT_RATE_CHANGE:
 		ret = mux_nb->ops->set_parent(hw, mux_nb->original_index);
 		break;
