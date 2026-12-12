@@ -17,6 +17,7 @@ description: |
 properties:
   compatible:
     enum:
+      - mediatek,mt6768-fhctl
       - mediatek,mt6795-fhctl
       - mediatek,mt8173-fhctl
       - mediatek,mt8186-fhctl
