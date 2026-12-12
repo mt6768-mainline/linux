@@ -12,6 +12,7 @@
 enum fhctl_variant {
 	FHCTL_PLLFH_V1,
 	FHCTL_PLLFH_V2,
+	FHCTL_PLLFH_V2_1,
 };
 
 struct fhctl_offset {

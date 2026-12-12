@@ -40,6 +40,19 @@ static const struct fhctl_offset fhctl_offset_v2 = {
 	.offset_mon = 0x10,
 };
 
+static const struct fhctl_offset fhctl_offset_v2_1 = {
+	.offset_hp_en = 0x4,
+	.offset_clk_con = 0x8,
+	.offset_rst_con = 0xc,
+	.offset_slope0 = 0x10,
+	.offset_slope1 = 0x14,
+	.offset_cfg = 0x0,
+	.offset_updnlmt = 0x4,
+	.offset_dds = 0x8,
+	.offset_dvfs = 0xc,
+	.offset_mon = 0x10,
+};
+
 const struct fhctl_offset *fhctl_get_offset_table(enum fhctl_variant v)
 {
 	switch (v) {
@@ -47,6 +60,8 @@ const struct fhctl_offset *fhctl_get_offset_table(enum fhctl_variant v)
 		return &fhctl_offset_v1;
 	case FHCTL_PLLFH_V2:
 		return &fhctl_offset_v2;
+	case FHCTL_PLLFH_V2_1:
+		return &fhctl_offset_v2_1;
 	default:
 		return ERR_PTR(-EINVAL);
 	};
