@@ -3418,10 +3418,10 @@ done:
 	if (*iter || last)
 		reset_mm_stats(walk, last);
 
-	spin_unlock(&mm_list->lock);
-
 	if (mm && first)
 		reset_bloom_filter(mm_state, walk->seq + 1);
+
+	spin_unlock(&mm_list->lock);
 
 	if (*iter)
 		mmdrop(*iter);
