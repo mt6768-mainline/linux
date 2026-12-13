@@ -2376,6 +2376,8 @@ static int __init zs_init(void)
 		zs_destroy_caches();
 		return rc;
 	}
+	/* A page isolated for compaction can outlive this module's ops */
+	__module_get(THIS_MODULE);
 #endif
 	zs_stat_init();
 	return 0;
