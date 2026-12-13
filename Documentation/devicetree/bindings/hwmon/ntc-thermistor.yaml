@@ -89,6 +89,10 @@ properties:
       - const: ntc,ncp15wl333
         deprecated: true
 
+  "#io-channel-cells":
+    description: IIO channel cells if providing temperature via IIO.
+    const: 0
+
   "#thermal-sensor-cells":
     description: Thermal sensor cells if used for thermal sensoring.
     const: 0
