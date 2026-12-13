@@ -547,6 +547,9 @@
 };
 
 &mt6358keys {
+	mediatek,long-press-mode = <1>;
+	power-off-time-sec = <0>;
+
 	home {
 		linux,keycodes = <KEY_VOLUMEUP>;
 	};
