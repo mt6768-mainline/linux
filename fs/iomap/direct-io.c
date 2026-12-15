@@ -318,6 +318,7 @@ static void iomap_dio_zero(const struct iomap_iter *iter, struct iomap_dio *dio,
 				  REQ_OP_WRITE | REQ_SYNC | REQ_IDLE);
 	fscrypt_set_bio_crypt_ctx(bio, inode, pos, GFP_KERNEL);
 	bio->bi_iter.bi_sector = iomap_sector(&iter->iomap, pos);
+	bio->bi_write_stream = iter->iomap.write_stream;
 	bio->bi_private = dio;
 	bio->bi_end_io = iomap_dio_bio_end_io;
 
@@ -349,6 +350,7 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 	fscrypt_set_bio_crypt_ctx(bio, iter->inode, pos, GFP_KERNEL);
 	bio->bi_iter.bi_sector = iomap_sector(&iter->iomap, pos);
 	bio->bi_write_hint = iter->inode->i_write_hint;
+	bio->bi_write_stream = iter->iomap.write_stream;
 	bio->bi_ioprio = iocb->ki_ioprio;
 	bio->bi_private = dio;
 	bio->bi_end_io = iomap_dio_bio_end_io;
@@ -747,6 +749,16 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	if (iov_iter_rw(iter) == READ) {
 		if (iomi.pos >= dio->i_size)
 			goto out_free_dio;
+
+		/*
+		 * Reading or zero-filling past the last block of the file is
+		 * pointless, and the zero-fill can fail with -EFAULT on an
+		 * otherwise valid short read. Cap this call at the end of
+		 * that block.
+		 */
+		iomi.len = min_t(u64, iomi.len,
+				 round_up(dio->i_size, i_blocksize(inode)) -
+				 iomi.pos);
 
 		if (user_backed_iter(iter))
 			dio->flags |= IOMAP_DIO_USER_BACKED;
