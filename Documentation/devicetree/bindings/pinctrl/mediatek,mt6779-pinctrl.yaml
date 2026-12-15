@@ -22,6 +22,7 @@ properties:
       - mediatek,mt6735-pinctrl
       - mediatek,mt6735m-pinctrl
       - mediatek,mt6765-pinctrl
+      - mediatek,mt6768-pinctrl
       - mediatek,mt6779-pinctrl
       - mediatek,mt6795-pinctrl
       - mediatek,mt6797-pinctrl
@@ -135,6 +136,38 @@ allOf:
               properties:
                 drive-strength:
                   enum: [1, 2, 4, 16]
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6768-pinctrl
+    then:
+      properties:
+        reg:
+          minItems: 10
+          maxItems: 10
+
+        reg-names:
+          items:
+            - const: gpio
+            - const: iocfg_lt
+            - const: iocfg_lm
+            - const: iocfg_lb
+            - const: iocfg_bl
+            - const: iocfg_rm
+            - const: iocfg_rb
+            - const: iocfg_rt
+            - const: iocfg_tl
+            - const: eint
+
+      patternProperties:
+        '-pins$':
+          patternProperties:
+            '^pins':
+              properties:
+                drive-strength:
+                  enum: [2, 4, 6, 8, 10, 12, 14, 16]
 
   - if:
       properties:
