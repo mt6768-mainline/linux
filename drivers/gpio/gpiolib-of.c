@@ -256,6 +256,14 @@ static void of_gpio_try_fixup_polarity(const struct device_node *np,
 		 */
 		{ "sdw10217201000",	"powerdown-gpios", false },
 #endif
+#if IS_ENABLED(CONFIG_DRM_PANEL_SYNAPTICS_R63353)
+		/*
+		 * The reset line of the Sharp LS068B3SX02 panel is active
+		 * low, but the DTS of the BSH SMM S2 boards incorrectly
+		 * specified it as active high.
+		 */
+		{ "sharp,ls068b3sx02",	"reset-gpios",	false },
+#endif
 	};
 	unsigned int i;
 
