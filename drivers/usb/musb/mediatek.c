@@ -16,6 +16,7 @@
 #include <linux/property.h>
 #include <linux/usb/role.h>
 #include <linux/usb/usb_phy_generic.h>
+#include <linux/workqueue.h>
 #include "musb_core.h"
 #include "musb_dma.h"
 
@@ -50,6 +51,8 @@ struct mtk_glue {
 	enum phy_mode phy_mode;
 	struct clk_bulk_data clks[MTK_MUSB_CLKS_NUM];
 	enum usb_role role;
+	enum usb_role desired_role;
+	struct work_struct role_work;
 	bool phy_powered;
 	struct usb_role_switch *role_sw;
 };
@@ -68,12 +71,27 @@ static int mtk_musb_clks_get(struct mtk_glue *glue)
 static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 {
 	struct musb *musb = glue->musb;
-	u8 devctl = readb(musb->mregs + MUSB_DEVCTL);
-	enum usb_role new_role;
+	unsigned long flags;
+	u8 devctl, power;
 	int ret;
 
 	if (role == glue->role)
 		return 0;
+
+	if (role != USB_ROLE_HOST && role != USB_ROLE_DEVICE &&
+	    role != USB_ROLE_NONE) {
+		dev_err(glue->dev, "Invalid State\n");
+		return -EINVAL;
+	}
+
+	if (glue->role == USB_ROLE_DEVICE) {
+		spin_lock_irqsave(&musb->lock, flags);
+		power = musb_readb(musb->mregs, MUSB_POWER);
+		musb_writeb(musb->mregs, MUSB_POWER,
+			    power & ~MUSB_POWER_SOFTCONN);
+		musb_g_disconnect(musb);
+		spin_unlock_irqrestore(&musb->lock, flags);
+	}
 
 	switch (role) {
 	case USB_ROLE_HOST:
@@ -83,14 +101,19 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 				return ret;
 			glue->phy_powered = true;
 		}
-		musb->xceiv->otg->state = OTG_STATE_A_WAIT_VRISE;
 		glue->phy_mode = PHY_MODE_USB_HOST;
-		new_role = USB_ROLE_HOST;
-
 		phy_set_mode(glue->phy, glue->phy_mode);
+
+		spin_lock_irqsave(&musb->lock, flags);
+		musb->xceiv->otg->state = OTG_STATE_A_WAIT_VRISE;
+		power = musb_readb(musb->mregs, MUSB_POWER);
+		musb_writeb(musb->mregs, MUSB_POWER,
+			    power & ~MUSB_POWER_SOFTCONN);
+		devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
 		devctl |= MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
 		MUSB_HST_MODE(musb);
+		spin_unlock_irqrestore(&musb->lock, flags);
 		break;
 	case USB_ROLE_DEVICE:
 		if (!glue->phy_powered) {
@@ -99,35 +122,52 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 				return ret;
 			glue->phy_powered = true;
 		}
-		musb->xceiv->otg->state = OTG_STATE_B_IDLE;
 		glue->phy_mode = PHY_MODE_USB_DEVICE;
-		new_role = USB_ROLE_DEVICE;
-
 		phy_set_mode(glue->phy, glue->phy_mode);
+
+		spin_lock_irqsave(&musb->lock, flags);
+		musb->xceiv->otg->state = OTG_STATE_B_IDLE;
+		devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
 		devctl &= ~MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+		musb_writeb(musb->mregs, MUSB_FADDR, 0);
 		MUSB_DEV_MODE(musb);
+		if (musb->softconnect) {
+			power = musb_readb(musb->mregs, MUSB_POWER);
+			musb_writeb(musb->mregs, MUSB_POWER,
+				    power | MUSB_POWER_SOFTCONN);
+		}
+		spin_unlock_irqrestore(&musb->lock, flags);
 		break;
 	case USB_ROLE_NONE:
-		glue->phy_mode = PHY_MODE_USB_OTG;
-		new_role = USB_ROLE_NONE;
-		phy_set_mode(glue->phy, glue->phy_mode);
+		spin_lock_irqsave(&musb->lock, flags);
+		musb->xceiv->otg->state = OTG_STATE_B_IDLE;
+		devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
 		devctl &= ~MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+		spin_unlock_irqrestore(&musb->lock, flags);
+
+		glue->phy_mode = PHY_MODE_USB_OTG;
+		phy_set_mode(glue->phy, glue->phy_mode);
 		if (glue->phy_powered) {
 			phy_power_off(glue->phy);
 			glue->phy_powered = false;
 		}
-
 		break;
 	default:
-		dev_err(glue->dev, "Invalid State\n");
 		return -EINVAL;
 	}
 
-	glue->role = new_role;
+	glue->role = role;
 
 	return 0;
+}
+
+static void mtk_role_work(struct work_struct *work)
+{
+	struct mtk_glue *glue = container_of(work, struct mtk_glue, role_work);
+
+	usb_role_switch_set_role(glue->role_sw, READ_ONCE(glue->desired_role));
 }
 
 static int musb_usb_role_sx_set(struct usb_role_switch *sw, enum usb_role role)
@@ -263,7 +303,8 @@ static int mtk_musb_set_mode(struct musb *musb, u8 mode)
 		return -EINVAL;
 	}
 
-	mtk_otg_switch_set(glue, new_role);
+	WRITE_ONCE(glue->desired_role, new_role);
+	schedule_work(&glue->role_work);
 	return 0;
 }
 
@@ -278,6 +319,7 @@ static int mtk_musb_init(struct musb *musb)
 	musb->xceiv = glue->xceiv;
 	musb->is_host = false;
 	musb->isr = mtk_musb_interrupt;
+	INIT_WORK(&glue->role_work, mtk_role_work);
 
 	/* Set TX/RX toggle enable */
 	musb_writew(musb->mregs, MUSB_TXTOGEN, MTK_TOGGLE_EN);
@@ -358,6 +400,7 @@ static int mtk_musb_exit(struct musb *musb)
 	struct device *dev = musb->controller;
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 
+	cancel_work_sync(&glue->role_work);
 	if (musb->port_mode == MUSB_OTG)
 		mtk_otg_switch_exit(glue);
 	if (glue->phy_powered) {
