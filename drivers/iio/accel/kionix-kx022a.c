@@ -6,6 +6,7 @@
  */
 
 #include <linux/array_size.h>
+#include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
@@ -155,6 +156,33 @@ static const struct regmap_config kx022a_regmap_config = {
 	.val_bits = 8,
 	.volatile_table = &kx022a_volatile_regs,
 	.rd_table = &kx022a_wo_regs,
+	.wr_table = &kx022a_ro_regs,
+	.rd_noinc_table = &kx022a_nir_regs,
+	.precious_table = &kx022a_precious_regs,
+	.max_register = KX022A_MAX_REGISTER,
+	.cache_type = REGCACHE_MAPLE,
+};
+
+static const struct regmap_range kx120_write_only_ranges[] = {
+	{
+		.range_min = KX022A_REG_SELF_TEST,
+		.range_max = KX022A_REG_SELF_TEST,
+	}, {
+		.range_min = KX022A_REG_BUF_CLEAR,
+		.range_max = KX022A_REG_BUF_CLEAR,
+	},
+};
+
+static const struct regmap_access_table kx120_wo_regs = {
+	.no_ranges = &kx120_write_only_ranges[0],
+	.n_no_ranges = ARRAY_SIZE(kx120_write_only_ranges),
+};
+
+static const struct regmap_config kx120_regmap_config = {
+	.reg_bits = 8,
+	.val_bits = 8,
+	.volatile_table = &kx022a_volatile_regs,
+	.rd_table = &kx120_wo_regs,
 	.wr_table = &kx022a_ro_regs,
 	.rd_noinc_table = &kx022a_nir_regs,
 	.precious_table = &kx022a_precious_regs,
@@ -402,6 +430,10 @@ static const u8 kx022a_odr_regvals[] = {
 	0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8,
 };
 
+static const u8 kx120_odr_regvals[] = {
+	0x8, 0x9, 0xa, 0xb, 0x0, 0x1, 0x2, 0x3, 0x4,
+};
+
 /*
  * range is typically +-2G/4G/8G/16G, distributed over the amount of bits.
  * The scale table can be calculated using
@@ -419,6 +451,13 @@ static const int kx022a_scale_table[][2] = {
 	{ 0, 1197101 },
 	{ 0, 2394202 },
 	{ 0, 4788403 },
+};
+
+/* KX120 ranges are (+/-) 2, 4, 8 G */
+static const int kx120_scale_table[][2] = {
+	{ 0, 598550 },
+	{ 0, 1197101 },
+	{ 0, 2394202 },
 };
 
 /* KX134ACR-LBZ ranges are (+/-) 8, 16, 32, 64 G */
@@ -631,6 +670,21 @@ static int kx022a_fifo_set_wmi(struct kx022a_data *data)
 
 	return regmap_update_bits(data->regmap, data->chip_info->buf_cntl1,
 				  KX022A_MASK_WM_TH, threshold);
+}
+
+static int kx120_fifo_set_wmi(struct kx022a_data *data)
+{
+	int ret;
+
+	ret = regmap_write(data->regmap, data->chip_info->buf_cntl1,
+			   data->watermark & 0xff);
+	if (ret)
+		return ret;
+
+	return regmap_update_bits(data->regmap, data->chip_info->buf_cntl2,
+				  KX120_MASK_WM_TH_HI,
+				  FIELD_PREP(KX120_MASK_WM_TH_HI,
+					     data->watermark >> 8));
 }
 
 static int kx022a_get_axis(struct kx022a_data *data,
@@ -1238,6 +1292,37 @@ const struct kx022a_chip_info kx022a_chip_info = {
 	.fifo_set_wmi			= kx022a_fifo_set_wmi,
 };
 EXPORT_SYMBOL_NS_GPL(kx022a_chip_info, "IIO_KX022A");
+
+const struct kx022a_chip_info kx120_chip_info = {
+	.name				= "kx120-1089",
+	.regmap_config			= &kx120_regmap_config,
+	.channels			= kx022a_channels,
+	.num_channels			= ARRAY_SIZE(kx022a_channels),
+	.scale_table			= kx120_scale_table,
+	.scale_table_size		= ARRAY_SIZE(kx120_scale_table) *
+					  ARRAY_SIZE(kx120_scale_table[0]),
+	.odr_regvals			= kx120_odr_regvals,
+	.fifo_length			= KX120_FIFO_LENGTH,
+	.who				= KX022A_REG_WHO,
+	.id				= KX120_ID,
+	.cntl				= KX022A_REG_CNTL,
+	.cntl2				= KX022A_REG_CNTL2,
+	.odcntl				= KX022A_REG_ODCNTL,
+	.buf_cntl1			= KX022A_REG_BUF_CNTL1,
+	.buf_cntl2			= KX022A_REG_BUF_CNTL2,
+	.buf_clear			= KX022A_REG_BUF_CLEAR,
+	.buf_status1			= KX022A_REG_BUF_STATUS_1,
+	.buf_smp_lvl_mask		= KX120_MASK_BUF_SMP_LVL,
+	.buf_read			= KX022A_REG_BUF_READ,
+	.inc1				= KX022A_REG_INC1,
+	.inc4				= KX022A_REG_INC4,
+	.inc5				= KX022A_REG_INC5,
+	.inc6				= KX022A_REG_INC6,
+	.xout_l				= KX022A_REG_XOUT_L,
+	.get_fifo_bytes_available	= kx132_get_fifo_bytes_available,
+	.fifo_set_wmi			= kx120_fifo_set_wmi,
+};
+EXPORT_SYMBOL_NS_GPL(kx120_chip_info, "IIO_KX022A");
 
 const struct kx022a_chip_info kx132_chip_info = {
 	.name			  = "kx132-1211",
