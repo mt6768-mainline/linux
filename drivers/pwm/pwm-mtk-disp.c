@@ -66,6 +66,35 @@ static void mtk_disp_pwm_update_bits(struct mtk_disp_pwm *mdp, u32 offset,
 	writel(value, address);
 }
 
+static int mtk_disp_pwm_enable_clks(struct pwm_chip *chip,
+				    struct mtk_disp_pwm *mdp)
+{
+	int err;
+
+	err = clk_prepare_enable(mdp->clk_main);
+	if (err < 0) {
+		dev_err(pwmchip_parent(chip), "Can't enable mdp->clk_main: %pe\n",
+			ERR_PTR(err));
+		return err;
+	}
+
+	err = clk_prepare_enable(mdp->clk_mm);
+	if (err < 0) {
+		dev_err(pwmchip_parent(chip), "Can't enable mdp->clk_mm: %pe\n",
+			ERR_PTR(err));
+		clk_disable_unprepare(mdp->clk_main);
+		return err;
+	}
+
+	return 0;
+}
+
+static void mtk_disp_pwm_disable_clks(struct mtk_disp_pwm *mdp)
+{
+	clk_disable_unprepare(mdp->clk_mm);
+	clk_disable_unprepare(mdp->clk_main);
+}
+
 static int mtk_disp_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 			      const struct pwm_state *state)
 {
@@ -77,31 +106,25 @@ static int mtk_disp_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	if (state->polarity != PWM_POLARITY_NORMAL)
 		return -EINVAL;
 
-	if (!state->enabled && mdp->enabled) {
+	if (!state->enabled) {
+		if (!mdp->enabled) {
+			err = mtk_disp_pwm_enable_clks(chip, mdp);
+			if (err < 0)
+				return err;
+		}
+
 		mtk_disp_pwm_update_bits(mdp, DISP_PWM_EN,
 					 mdp->data->enable_mask, 0x0);
-		clk_disable_unprepare(mdp->clk_mm);
-		clk_disable_unprepare(mdp->clk_main);
+		mtk_disp_pwm_disable_clks(mdp);
 
 		mdp->enabled = false;
 		return 0;
 	}
 
 	if (!mdp->enabled) {
-		err = clk_prepare_enable(mdp->clk_main);
-		if (err < 0) {
-			dev_err(pwmchip_parent(chip), "Can't enable mdp->clk_main: %pe\n",
-				ERR_PTR(err));
+		err = mtk_disp_pwm_enable_clks(chip, mdp);
+		if (err < 0)
 			return err;
-		}
-
-		err = clk_prepare_enable(mdp->clk_mm);
-		if (err < 0) {
-			dev_err(pwmchip_parent(chip), "Can't enable mdp->clk_mm: %pe\n",
-				ERR_PTR(err));
-			clk_disable_unprepare(mdp->clk_main);
-			return err;
-		}
 	}
 
 	/*
@@ -118,10 +141,8 @@ static int mtk_disp_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	clk_div = mul_u64_u64_div_u64(state->period, rate, NSEC_PER_SEC) >>
 			  PWM_PERIOD_BIT_WIDTH;
 	if (clk_div > PWM_CLKDIV_MAX) {
-		if (!mdp->enabled) {
-			clk_disable_unprepare(mdp->clk_mm);
-			clk_disable_unprepare(mdp->clk_main);
-		}
+		if (!mdp->enabled)
+			mtk_disp_pwm_disable_clks(mdp);
 		return -EINVAL;
 	}
 
@@ -178,18 +199,9 @@ static int mtk_disp_pwm_get_state(struct pwm_chip *chip,
 	u32 clk_div, pwm_en, con0, con1;
 	int err;
 
-	err = clk_prepare_enable(mdp->clk_main);
-	if (err < 0) {
-		dev_err(pwmchip_parent(chip), "Can't enable mdp->clk_main: %pe\n", ERR_PTR(err));
+	err = mtk_disp_pwm_enable_clks(chip, mdp);
+	if (err < 0)
 		return err;
-	}
-
-	err = clk_prepare_enable(mdp->clk_mm);
-	if (err < 0) {
-		dev_err(pwmchip_parent(chip), "Can't enable mdp->clk_mm: %pe\n", ERR_PTR(err));
-		clk_disable_unprepare(mdp->clk_main);
-		return err;
-	}
 
 	/*
 	 * Apply DISP_PWM_DEBUG settings to choose whether to enable or disable
@@ -217,8 +229,7 @@ static int mtk_disp_pwm_get_state(struct pwm_chip *chip,
 	state->duty_cycle = DIV64_U64_ROUND_UP(high_width * (clk_div + 1) * NSEC_PER_SEC,
 					       rate);
 	state->polarity = PWM_POLARITY_NORMAL;
-	clk_disable_unprepare(mdp->clk_mm);
-	clk_disable_unprepare(mdp->clk_main);
+	mtk_disp_pwm_disable_clks(mdp);
 
 	return 0;
 }
