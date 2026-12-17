@@ -145,6 +145,8 @@ struct kx022a_data;
  *				the second value is the	fractional part as
  *				parts per billion.
  * @scale_table_size:		Amount of values in tables.
+ * @odr_regvals:		register values corresponding to the supported
+ *				output data rates
  * @channels:			pointer to iio_chan_spec array
  * @num_channels:		number of iio_chan_spec channels
  * @fifo_length:		number of 16-bit samples in a full buffer
@@ -167,12 +169,15 @@ struct kx022a_data;
  * @get_fifo_bytes_available:	function pointer to get amount of acceleration
  *				data bytes currently stored in the sensor's FIFO
  *				buffer
+ * @fifo_set_wmi:		function pointer to configure the FIFO
+ *				watermark threshold
  */
 struct kx022a_chip_info {
 	const char *name;
 	const struct regmap_config *regmap_config;
 	const int (*scale_table)[2];
 	const int scale_table_size;
+	const u8 *odr_regvals;
 	const struct iio_chan_spec *channels;
 	unsigned int num_channels;
 	unsigned int fifo_length;
@@ -193,6 +198,7 @@ struct kx022a_chip_info {
 	u8 inc6;
 	u8 xout_l;
 	int (*get_fifo_bytes_available)(struct kx022a_data *);
+	int (*fifo_set_wmi)(struct kx022a_data *data);
 };
 
 int kx022a_probe_internal(struct device *dev, const struct kx022a_chip_info *chip_info);

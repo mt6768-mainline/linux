@@ -296,7 +296,7 @@ struct kx022a_data {
 	 * concurrent accesses.
 	 */
 	struct mutex mutex;
-	u8 watermark;
+	u16 watermark;
 
 	__le16 *fifo_buffer;
 
@@ -398,6 +398,10 @@ static const unsigned int kx022a_odrs[] = {
 	5 * MEGA,
 };
 
+static const u8 kx022a_odr_regvals[] = {
+	0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8,
+};
+
 /*
  * range is typically +-2G/4G/8G/16G, distributed over the amount of bits.
  * The scale table can be calculated using
@@ -451,20 +455,40 @@ static int kx022a_read_avail(struct iio_dev *indio_dev,
 
 #define KX022A_DEFAULT_PERIOD_NS (20 * NSEC_PER_MSEC)
 
-static void kx022a_reg2freq(unsigned int val,  int *val1, int *val2)
+static int kx022a_reg2freq(struct kx022a_data *data, unsigned int val,
+			   int *val1, int *val2)
 {
-	*val1 = kx022a_accel_samp_freq_table[val & KX022A_MASK_ODR][0];
-	*val2 = kx022a_accel_samp_freq_table[val & KX022A_MASK_ODR][1];
+	int i;
+
+	val &= KX022A_MASK_ODR;
+
+	for (i = 0; i < ARRAY_SIZE(kx022a_accel_samp_freq_table); i++) {
+		if (data->chip_info->odr_regvals[i] == val) {
+			*val1 = kx022a_accel_samp_freq_table[i][0];
+			*val2 = kx022a_accel_samp_freq_table[i][1];
+			return 0;
+		}
+	}
+
+	dev_err(data->dev, "Invalid ODR\n");
+	return -EINVAL;
 }
 
-static void kx022a_reg2scale(struct kx022a_data *data, unsigned int val,
-			     unsigned int *val1, unsigned int *val2)
+static int kx022a_reg2scale(struct kx022a_data *data, unsigned int val,
+			    int *val1, int *val2)
 {
 	val &= KX022A_MASK_GSEL;
 	val >>= KX022A_GSEL_SHIFT;
 
+	if (val >= data->chip_info->scale_table_size / 2) {
+		dev_err(data->dev, "Invalid GSEL\n");
+		return -EINVAL;
+	}
+
 	*val1 = data->chip_info->scale_table[val][0];
 	*val2 = data->chip_info->scale_table[val][1];
+
+	return 0;
 }
 
 static int __kx022a_turn_on_off(struct kx022a_data *data, bool on)
@@ -545,7 +569,8 @@ static int __kx022a_write_raw(struct iio_dev *idev,
 
 		ret = regmap_update_bits(data->regmap,
 					 data->chip_info->odcntl,
-					 KX022A_MASK_ODR, n);
+					 KX022A_MASK_ODR,
+					 data->chip_info->odr_regvals[n]);
 		data->odr_ns = kx022a_odrs[n];
 		kx022a_turn_on_unlock(data);
 		return ret;
@@ -651,13 +676,9 @@ static int kx022a_read_raw(struct iio_dev *idev,
 		if (ret)
 			return ret;
 
-		if ((regval & KX022A_MASK_ODR) >=
-		    ARRAY_SIZE(kx022a_accel_samp_freq_table)) {
-			dev_err(data->dev, "Invalid ODR\n");
-			return -EINVAL;
-		}
-
-		kx022a_reg2freq(regval, val, val2);
+		ret = kx022a_reg2freq(data, regval, val, val2);
+		if (ret)
+			return ret;
 
 		return IIO_VAL_INT_PLUS_MICRO;
 
@@ -666,7 +687,9 @@ static int kx022a_read_raw(struct iio_dev *idev,
 		if (ret < 0)
 			return ret;
 
-		kx022a_reg2scale(data, regval, val, val2);
+		ret = kx022a_reg2scale(data, regval, val, val2);
+		if (ret)
+			return ret;
 
 		return IIO_VAL_INT_PLUS_NANO;
 	}
@@ -986,7 +1009,7 @@ static int kx022a_fifo_enable(struct kx022a_data *data)
 		goto err_free_out;
 
 	/* Update watermark to HW */
-	ret = kx022a_fifo_set_wmi(data);
+	ret = data->chip_info->fifo_set_wmi(data);
 	if (ret)
 		goto err_turn_on_out;
 
@@ -1194,6 +1217,7 @@ const struct kx022a_chip_info kx022a_chip_info = {
 	.scale_table			= kx022a_scale_table,
 	.scale_table_size		= ARRAY_SIZE(kx022a_scale_table) *
 					  ARRAY_SIZE(kx022a_scale_table[0]),
+	.odr_regvals			= kx022a_odr_regvals,
 	.fifo_length			= KX022A_FIFO_LENGTH,
 	.who				= KX022A_REG_WHO,
 	.id				= KX022A_ID,
@@ -1211,6 +1235,7 @@ const struct kx022a_chip_info kx022a_chip_info = {
 	.inc6				= KX022A_REG_INC6,
 	.xout_l				= KX022A_REG_XOUT_L,
 	.get_fifo_bytes_available	= kx022a_get_fifo_bytes_available,
+	.fifo_set_wmi			= kx022a_fifo_set_wmi,
 };
 EXPORT_SYMBOL_NS_GPL(kx022a_chip_info, "IIO_KX022A");
 
@@ -1222,6 +1247,7 @@ const struct kx022a_chip_info kx132_chip_info = {
 	.scale_table			= kx022a_scale_table,
 	.scale_table_size		= ARRAY_SIZE(kx022a_scale_table) *
 					  ARRAY_SIZE(kx022a_scale_table[0]),
+	.odr_regvals		  = kx022a_odr_regvals,
 	.fifo_length		  = KX132_FIFO_LENGTH,
 	.who			  = KX132_REG_WHO,
 	.id			  = KX132_ID,
@@ -1240,6 +1266,7 @@ const struct kx022a_chip_info kx132_chip_info = {
 	.inc6			  = KX132_REG_INC6,
 	.xout_l			  = KX132_REG_XOUT_L,
 	.get_fifo_bytes_available = kx132_get_fifo_bytes_available,
+	.fifo_set_wmi		  = kx022a_fifo_set_wmi,
 };
 EXPORT_SYMBOL_NS_GPL(kx132_chip_info, "IIO_KX022A");
 
@@ -1251,6 +1278,7 @@ const struct kx022a_chip_info kx134_chip_info = {
 	.scale_table			= kx134acr_lbz_scale_table,
 	.scale_table_size		= ARRAY_SIZE(kx134acr_lbz_scale_table) *
 					  ARRAY_SIZE(kx134acr_lbz_scale_table[0]),
+	.odr_regvals		  = kx022a_odr_regvals,
 	.fifo_length		  = KX132_FIFO_LENGTH,
 	.who			  = KX132_REG_WHO,
 	.id			  = KX134_1211_ID,
@@ -1269,6 +1297,7 @@ const struct kx022a_chip_info kx134_chip_info = {
 	.inc6			  = KX132_REG_INC6,
 	.xout_l			  = KX132_REG_XOUT_L,
 	.get_fifo_bytes_available = kx132_get_fifo_bytes_available,
+	.fifo_set_wmi		  = kx022a_fifo_set_wmi,
 };
 EXPORT_SYMBOL_NS_GPL(kx134_chip_info, "IIO_KX022A");
 
@@ -1287,6 +1316,7 @@ const struct kx022a_chip_info kx132acr_chip_info = {
 	.scale_table			= kx022a_scale_table,
 	.scale_table_size		= ARRAY_SIZE(kx022a_scale_table) *
 					  ARRAY_SIZE(kx022a_scale_table[0]),
+	.odr_regvals			= kx022a_odr_regvals,
 	.fifo_length			= KX022A_FIFO_LENGTH,
 	.who				= KX022A_REG_WHO,
 	.id				= KX132ACR_LBZ_ID,
@@ -1304,6 +1334,7 @@ const struct kx022a_chip_info kx132acr_chip_info = {
 	.inc6				= KX022A_REG_INC6,
 	.xout_l				= KX022A_REG_XOUT_L,
 	.get_fifo_bytes_available	= kx022a_get_fifo_bytes_available,
+	.fifo_set_wmi			= kx022a_fifo_set_wmi,
 };
 EXPORT_SYMBOL_NS_GPL(kx132acr_chip_info, "IIO_KX022A");
 
@@ -1315,6 +1346,7 @@ const struct kx022a_chip_info kx134acr_chip_info = {
 	.scale_table			= kx134acr_lbz_scale_table,
 	.scale_table_size		= ARRAY_SIZE(kx134acr_lbz_scale_table) *
 					  ARRAY_SIZE(kx134acr_lbz_scale_table[0]),
+	.odr_regvals			= kx022a_odr_regvals,
 	.fifo_length			= KX022A_FIFO_LENGTH,
 	.who				= KX022A_REG_WHO,
 	.id				= KX134ACR_LBZ_ID,
@@ -1332,6 +1364,7 @@ const struct kx022a_chip_info kx134acr_chip_info = {
 	.inc6				= KX022A_REG_INC6,
 	.xout_l				= KX022A_REG_XOUT_L,
 	.get_fifo_bytes_available	= kx022a_get_fifo_bytes_available,
+	.fifo_set_wmi			= kx022a_fifo_set_wmi,
 };
 EXPORT_SYMBOL_NS_GPL(kx134acr_chip_info, "IIO_KX022A");
 
