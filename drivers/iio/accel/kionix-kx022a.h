@@ -13,6 +13,7 @@
 
 #define KX022A_REG_WHO		0x0f
 #define KX022A_ID		0xc8
+#define KX120_ID		0x49
 #define KX132ACR_LBZ_ID		0xd8
 #define KX134ACR_LBZ_ID		0xcc
 
@@ -51,8 +52,10 @@
 #define KX022A_REG_BUF_CNTL2	0x3b
 #define KX022A_MASK_BUF_EN	BIT(7)
 #define KX022A_MASK_BRES16	BIT(6)
+#define KX120_MASK_WM_TH_HI	GENMASK(3, 2)
 #define KX022A_REG_BUF_STATUS_1	0x3c
 #define KX022A_REG_BUF_STATUS_2	0x3d
+#define KX120_MASK_BUF_SMP_LVL	GENMASK(10, 0)
 #define KX022A_REG_BUF_CLEAR	0x3e
 #define KX022A_REG_BUF_READ	0x3f
 #define KX022A_MASK_ODR		GENMASK(3, 0)
@@ -212,6 +215,7 @@ struct kx022a_chip_info {
 int kx022a_probe_internal(struct device *dev, const struct kx022a_chip_info *chip_info);
 
 extern const struct kx022a_chip_info kx022a_chip_info;
+extern const struct kx022a_chip_info kx120_chip_info;
 extern const struct kx022a_chip_info kx132_chip_info;
 extern const struct kx022a_chip_info kx134_chip_info;
 extern const struct kx022a_chip_info kx132acr_chip_info;
