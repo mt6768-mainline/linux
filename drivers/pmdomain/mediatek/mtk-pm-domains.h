@@ -19,6 +19,7 @@
 #define MTK_SCPD_INFRA_PWR_CTL		BIT(12)
 #define MTK_SCPD_SIMPLE_PWRSEQ		BIT(13)
 #define MTK_SCPD_MODEM_SECURE_PWRSEQ	BIT(14)
+#define MTK_SCPD_MODEM_FULL_PWRSEQ	BIT(15)
 #define MTK_SCPD_CAPS(_scpd, _x)	((_scpd)->data ?		\
 					 (_scpd)->data->caps & (_x) :	\
 					 (_scpd)->hwv_data->caps & (_x))
@@ -160,6 +161,10 @@ enum scpsys_mtcmos_type {
  * @ctl_offs: The offset for main power control register.
  * @sram_pdn_bits: The mask for sram power control bits.
  * @sram_pdn_ack_bits: The mask for sram power control acked bits.
+ * @sram_iso_offs: The offset for external sram isolation control register.
+ * @sram_iso_mask: The mask for external sram isolation control bits.
+ * @extra_pwr_offs: The offset for extra power control register.
+ * @extra_pwr_mask: The mask for extra power control bits.
  * @ext_buck_iso_offs: The offset for external buck isolation
  * @ext_buck_iso_mask: The mask for external buck isolation
  * @caps: The flag for active wake-up action.
@@ -173,6 +178,10 @@ struct scpsys_domain_data {
 	int ctl_offs;
 	u32 sram_pdn_bits;
 	u32 sram_pdn_ack_bits;
+	int sram_iso_offs;
+	u32 sram_iso_mask;
+	int extra_pwr_offs;
+	u32 extra_pwr_mask;
 	int ext_buck_iso_offs;
 	u32 ext_buck_iso_mask;
 	u16 caps;
